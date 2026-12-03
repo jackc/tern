@@ -71,3 +71,25 @@ drop table widgets;
 Run `go mod tidy` to add the imports, then `go run .`. Tern creates the version
 table and applies the migration. See [Migrations](../README.markdown#migrations)
 for the file format and ordering rules.
+
+## Migrations embedded in a subdirectory
+
+`LoadMigrations` looks for numbered SQL files at the root of the filesystem you
+give it. When you embed a directory, the embedded paths still have that
+directory prefix. Pass an `fs.Sub` rooted at the migrations directory instead:
+
+```go
+//go:embed migrations/*.sql
+var embeddedMigrations embed.FS
+```
+
+With `embed` imported alongside `io/fs`, replace the call using `os.DirFS`
+with:
+
+```go
+migrations, err := fs.Sub(embeddedMigrations, "migrations")
+if err != nil {
+	return err
+}
+return migrateDatabase(ctx, pool, migrations)
+```

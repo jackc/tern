@@ -204,6 +204,8 @@ func FindMigrations(fsys fs.FS) ([]string, error) {
 	return paths, nil
 }
 
+// LoadMigrations reads migration files from the root of fsys. If the files are
+// embedded in a subdirectory, use [fs.Sub] to make that directory the root.
 func (m *Migrator) LoadMigrations(fsys fs.FS) error {
 	mainTmpl := template.New("main").Funcs(sprig.TxtFuncMap()).Funcs(
 		template.FuncMap{
