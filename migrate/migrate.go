@@ -128,9 +128,26 @@ func (m *Migration) irreversible() bool {
 	return m.DownSQL == "" && m.DownFunc == nil
 }
 
+// Locker prevents concurrent migrations. The Migrator calls Lock before it creates or changes the version table and
+// calls Unlock after, even if the operation failed. Unlock is not called if Lock returns an error. conn is the
+// Migrator's connection; a Locker must not close it.
+type Locker interface {
+	Lock(ctx context.Context, conn *pgx.Conn) error
+	Unlock(ctx context.Context, conn *pgx.Conn) error
+}
+
+// NopLocker is a Locker that takes no lock. The caller is then responsible for preventing concurrent migrations.
+type NopLocker struct{}
+
+func (NopLocker) Lock(ctx context.Context, conn *pgx.Conn) error   { return nil }
+func (NopLocker) Unlock(ctx context.Context, conn *pgx.Conn) error { return nil }
+
 type MigratorOptions struct {
 	// DisableTx causes the Migrator not to run migrations in a transaction.
 	DisableTx bool
+
+	// Locker prevents concurrent migrations. If nil, the Migrator uses a PostgreSQL session-level advisory lock.
+	Locker Locker
 }
 
 type Migrator struct {
@@ -365,6 +382,25 @@ func releaseAdvisoryLock(ctx context.Context, conn *pgx.Conn) error {
 	return err
 }
 
+// advisoryLocker is the default Locker.
+type advisoryLocker struct{}
+
+func (advisoryLocker) Lock(ctx context.Context, conn *pgx.Conn) error {
+	return acquireAdvisoryLock(ctx, conn)
+}
+
+func (advisoryLocker) Unlock(ctx context.Context, conn *pgx.Conn) error {
+	return releaseAdvisoryLock(ctx, conn)
+}
+
+func (m *Migrator) locker() Locker {
+	// options is nil when NewMigratorEx is called with nil opts.
+	if m.options != nil && m.options.Locker != nil {
+		return m.options.Locker
+	}
+	return advisoryLocker{}
+}
+
 // MigrateTo migrates to targetVersion
 func (m *Migrator) MigrateTo(ctx context.Context, targetVersion int32) (err error) {
 	if err := m.validate(); err != nil {
@@ -383,12 +419,12 @@ func (m *Migrator) MigrateTo(ctx context.Context, targetVersion int32) (err erro
 		return nil
 	}
 
-	err = acquireAdvisoryLock(ctx, m.conn)
+	err = m.locker().Lock(ctx, m.conn)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		unlockErr := releaseAdvisoryLock(ctx, m.conn)
+		unlockErr := m.locker().Unlock(ctx, m.conn)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}
@@ -521,12 +557,12 @@ func (m *Migrator) atTargetVersion(ctx context.Context, targetVersion int32) (bo
 // SetVersion sets the current migration version without running any migrations.
 // This is useful for baselining an existing database when adopting tern.
 func (m *Migrator) SetVersion(ctx context.Context, version int32) (err error) {
-	err = acquireAdvisoryLock(ctx, m.conn)
+	err = m.locker().Lock(ctx, m.conn)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		unlockErr := releaseAdvisoryLock(ctx, m.conn)
+		unlockErr := m.locker().Unlock(ctx, m.conn)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}
@@ -537,12 +573,12 @@ func (m *Migrator) SetVersion(ctx context.Context, version int32) (err error) {
 }
 
 func (m *Migrator) ensureSchemaVersionTableExists(ctx context.Context) (err error) {
-	err = acquireAdvisoryLock(ctx, m.conn)
+	err = m.locker().Lock(ctx, m.conn)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		unlockErr := releaseAdvisoryLock(ctx, m.conn)
+		unlockErr := m.locker().Unlock(ctx, m.conn)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}

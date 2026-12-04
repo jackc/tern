@@ -2,6 +2,7 @@ package migrate_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -389,6 +390,119 @@ func TestMigrateToSkipsAdvisoryLockWhenAtTarget(t *testing.T) {
 	require.NoError(t, m.Migrate(ctx))
 	require.Less(t, time.Since(start), 2*time.Second,
 		"Migrate at target should not contend on the advisory lock")
+}
+
+// holdTernAdvisoryLock takes tern's advisory lock from a separate session until the test ends.
+func holdTernAdvisoryLock(t *testing.T) {
+	connStr, ok := os.LookupEnv("MIGRATE_TEST_CONN_STRING")
+	require.True(t, ok, "MIGRATE_TEST_CONN_STRING must be set")
+	lockConn, err := pgx.Connect(context.Background(), connStr)
+	require.NoError(t, err)
+	// Closing the session releases the lock.
+	t.Cleanup(func() { lockConn.Close(context.Background()) })
+
+	const ternLockNum = int64(9628173550095224)
+	_, err = lockConn.Exec(context.Background(), "select pg_advisory_lock($1)", ternLockNum)
+	require.NoError(t, err)
+}
+
+func TestMigratorDefaultLockerWaitsForAdvisoryLock(t *testing.T) {
+	// Setup
+	conn := connectConn(t)
+	defer conn.Close(context.Background())
+	holdTernAdvisoryLock(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	// Act
+	_, err := migrate.NewMigratorEx(ctx, conn, versionTable, &migrate.MigratorOptions{})
+
+	// Check
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestMigratorNopLockerIgnoresAdvisoryLock(t *testing.T) {
+	// Setup
+	conn := connectConn(t)
+	defer conn.Close(context.Background())
+	holdTernAdvisoryLock(t)
+	// Bound the calls so a regression fails clearly instead of hanging.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Act
+	m, newErr := migrate.NewMigratorEx(ctx, conn, versionTable, &migrate.MigratorOptions{Locker: migrate.NopLocker{}})
+	require.NoError(t, newErr)
+	m.AppendMigration("Create t1", "create table t1(id serial);", "drop table t1;")
+	migrateErr := m.MigrateTo(ctx, 1)
+	versionAfterMigrate := currentVersion(t, conn)
+	setVersionErr := m.SetVersion(ctx, 0)
+
+	// Check
+	require.NoError(t, migrateErr)
+	require.EqualValues(t, 1, versionAfterMigrate)
+	require.NoError(t, setVersionErr)
+	require.EqualValues(t, 0, currentVersion(t, conn))
+}
+
+type recordingLocker struct {
+	calls   []string
+	conns   []*pgx.Conn
+	lockErr error
+}
+
+func (l *recordingLocker) Lock(ctx context.Context, conn *pgx.Conn) error {
+	l.calls = append(l.calls, "lock")
+	l.conns = append(l.conns, conn)
+	return l.lockErr
+}
+
+func (l *recordingLocker) Unlock(ctx context.Context, conn *pgx.Conn) error {
+	l.calls = append(l.calls, "unlock")
+	l.conns = append(l.conns, conn)
+	return nil
+}
+
+func TestMigratorCustomLockerWrapsEachOperation(t *testing.T) {
+	// Setup
+	conn := connectConn(t)
+	defer conn.Close(context.Background())
+	ctx := context.Background()
+	locker := &recordingLocker{}
+
+	// Act
+	m, err := migrate.NewMigratorEx(ctx, conn, versionTable, &migrate.MigratorOptions{Locker: locker})
+	require.NoError(t, err)
+	m.AppendMigration("Create t1", "create table t1(id serial);", "drop table t1;")
+	require.NoError(t, m.MigrateTo(ctx, 1))
+	require.NoError(t, m.SetVersion(ctx, 0))
+
+	// Check: NewMigratorEx, MigrateTo and SetVersion each lock and unlock once on the Migrator's connection.
+	assert.Equal(t, []string{"lock", "unlock", "lock", "unlock", "lock", "unlock"}, locker.calls)
+	for _, c := range locker.conns {
+		assert.Same(t, conn, c)
+	}
+}
+
+func TestMigratorCustomLockerLockError(t *testing.T) {
+	// Setup
+	conn := connectConn(t)
+	defer conn.Close(context.Background())
+	ctx := context.Background()
+	locker := &recordingLocker{}
+	m, err := migrate.NewMigratorEx(ctx, conn, versionTable, &migrate.MigratorOptions{Locker: locker})
+	require.NoError(t, err)
+	m.AppendMigration("Create t1", "create table t1(id serial);", "drop table t1;")
+	locker.calls = nil
+	locker.lockErr = errors.New("lock failed")
+
+	// Act
+	err = m.MigrateTo(ctx, 1)
+
+	// Check
+	require.ErrorIs(t, err, locker.lockErr)
+	assert.Equal(t, []string{"lock"}, locker.calls, "Unlock must not be called when Lock fails")
+	require.EqualValues(t, 0, currentVersion(t, conn))
 }
 
 func TestMigrateUsingGoFunctions(t *testing.T) {
