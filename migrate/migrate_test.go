@@ -449,17 +449,27 @@ type recordingLocker struct {
 	calls   []string
 	conns   []*pgx.Conn
 	lockErr error
+	onLock  func() // called after Lock is recorded, if set
+
+	// State of the context passed to the last Unlock, taken at the time of the call.
+	unlockCtxErr      error
+	unlockHasDeadline bool
 }
 
 func (l *recordingLocker) Lock(ctx context.Context, conn *pgx.Conn) error {
 	l.calls = append(l.calls, "lock")
 	l.conns = append(l.conns, conn)
+	if l.onLock != nil {
+		l.onLock()
+	}
 	return l.lockErr
 }
 
 func (l *recordingLocker) Unlock(ctx context.Context, conn *pgx.Conn) error {
 	l.calls = append(l.calls, "unlock")
 	l.conns = append(l.conns, conn)
+	l.unlockCtxErr = ctx.Err()
+	_, l.unlockHasDeadline = ctx.Deadline()
 	return nil
 }
 
@@ -503,6 +513,60 @@ func TestMigratorCustomLockerLockError(t *testing.T) {
 	require.ErrorIs(t, err, locker.lockErr)
 	assert.Equal(t, []string{"lock"}, locker.calls, "Unlock must not be called when Lock fails")
 	require.EqualValues(t, 0, currentVersion(t, conn))
+}
+
+func TestMigratorCustomLockerUnlocksAfterCancel(t *testing.T) {
+	// The caller's context is canceled while the lock is held. Each operation must still call Unlock, with a context
+	// that is not canceled and has a deadline.
+	tests := []struct {
+		name string
+		act  func(ctx context.Context, conn *pgx.Conn, opts *migrate.MigratorOptions, m *migrate.Migrator) error
+	}{
+		{
+			name: "NewMigratorEx",
+			act: func(ctx context.Context, conn *pgx.Conn, opts *migrate.MigratorOptions, m *migrate.Migrator) error {
+				_, err := migrate.NewMigratorEx(ctx, conn, versionTable, opts)
+				return err
+			},
+		},
+		{
+			name: "MigrateTo",
+			act: func(ctx context.Context, conn *pgx.Conn, opts *migrate.MigratorOptions, m *migrate.Migrator) error {
+				m.AppendMigration("Create t1", "create table t1(id serial);", "drop table t1;")
+				return m.MigrateTo(ctx, 1)
+			},
+		},
+		{
+			name: "SetVersion",
+			act: func(ctx context.Context, conn *pgx.Conn, opts *migrate.MigratorOptions, m *migrate.Migrator) error {
+				return m.SetVersion(ctx, 1)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Setup
+			conn := connectConn(t)
+			defer conn.Close(context.Background())
+			locker := &recordingLocker{}
+			opts := &migrate.MigratorOptions{Locker: locker}
+			m, err := migrate.NewMigratorEx(context.Background(), conn, versionTable, opts)
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			locker.calls = nil
+			locker.onLock = cancel
+
+			// Act
+			err = tt.act(ctx, conn, opts, m)
+
+			// Check
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, []string{"lock", "unlock"}, locker.calls)
+			assert.NoError(t, locker.unlockCtxErr, "Unlock must get a context that is not canceled with the caller's")
+			assert.True(t, locker.unlockHasDeadline, "Unlock must get a bounded context")
+		})
+	}
 }
 
 func TestMigrateUsingGoFunctions(t *testing.T) {

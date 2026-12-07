@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/jackc/pgx/v5"
@@ -129,8 +130,11 @@ func (m *Migration) irreversible() bool {
 }
 
 // Locker prevents concurrent migrations. The Migrator calls Lock before it creates or changes the version table and
-// calls Unlock after, even if the operation failed. Unlock is not called if Lock returns an error. conn is the
-// Migrator's connection; a Locker must not close it.
+// calls Unlock after, even if the operation failed. Unlock is not called if Lock returns an error. Unlock gets a context
+// that is not canceled with the caller's context and has its own timeout. conn is the Migrator's connection; a Locker
+// must not close it. After a failure or cancellation conn may already be closed when Unlock is called, so a lock that
+// outlives the session must be released without conn. A Locker covers Migrator operations only; InstallCodePackage and
+// LockExecTx keep using the advisory lock.
 type Locker interface {
 	Lock(ctx context.Context, conn *pgx.Conn) error
 	Unlock(ctx context.Context, conn *pgx.Conn) error
@@ -403,6 +407,15 @@ func (m *Migrator) locker() Locker {
 	return advisoryLocker{}
 }
 
+// unlockTimeout bounds Unlock, which does not stop when the caller's context is canceled.
+const unlockTimeout = 10 * time.Second
+
+func (m *Migrator) unlock(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
+	defer cancel()
+	return m.locker().Unlock(ctx, m.conn)
+}
+
 // MigrateTo migrates to targetVersion
 func (m *Migrator) MigrateTo(ctx context.Context, targetVersion int32) (err error) {
 	if err := m.validate(); err != nil {
@@ -426,7 +439,7 @@ func (m *Migrator) MigrateTo(ctx context.Context, targetVersion int32) (err erro
 		return err
 	}
 	defer func() {
-		unlockErr := m.locker().Unlock(ctx, m.conn)
+		unlockErr := m.unlock(ctx)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}
@@ -564,7 +577,7 @@ func (m *Migrator) SetVersion(ctx context.Context, version int32) (err error) {
 		return err
 	}
 	defer func() {
-		unlockErr := m.locker().Unlock(ctx, m.conn)
+		unlockErr := m.unlock(ctx)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}
@@ -580,7 +593,7 @@ func (m *Migrator) ensureSchemaVersionTableExists(ctx context.Context) (err erro
 		return err
 	}
 	defer func() {
-		unlockErr := m.locker().Unlock(ctx, m.conn)
+		unlockErr := m.unlock(ctx)
 		if err == nil && unlockErr != nil {
 			err = unlockErr
 		}
