@@ -446,10 +446,11 @@ func TestMigratorNopLockerIgnoresAdvisoryLock(t *testing.T) {
 }
 
 type recordingLocker struct {
-	calls   []string
-	conns   []*pgx.Conn
-	lockErr error
-	onLock  func() // called after Lock is recorded, if set
+	calls     []string
+	conns     []*pgx.Conn
+	lockErr   error
+	unlockErr error
+	onLock    func() // called after Lock is recorded, if set
 
 	// State of the context passed to the last Unlock, taken at the time of the call.
 	unlockCtxErr      error
@@ -470,7 +471,7 @@ func (l *recordingLocker) Unlock(ctx context.Context, conn *pgx.Conn) error {
 	l.conns = append(l.conns, conn)
 	l.unlockCtxErr = ctx.Err()
 	_, l.unlockHasDeadline = ctx.Deadline()
-	return nil
+	return l.unlockErr
 }
 
 func TestMigratorCustomLockerWrapsEachOperation(t *testing.T) {
@@ -515,6 +516,19 @@ func TestMigratorCustomLockerLockError(t *testing.T) {
 	require.EqualValues(t, 0, currentVersion(t, conn))
 }
 
+func TestMigratorCustomLockerUnlockError(t *testing.T) {
+	ctx := context.Background()
+	conn := connectConn(t)
+	defer conn.Close(ctx)
+	locker := &recordingLocker{}
+	m, err := migrate.NewMigratorEx(ctx, conn, versionTable, &migrate.MigratorOptions{Locker: locker})
+	require.NoError(t, err)
+
+	locker.unlockErr = errors.New("unlock failed")
+	require.Same(t, locker.unlockErr, m.SetVersion(ctx, 1))
+	require.EqualValues(t, 1, currentVersion(t, conn))
+}
+
 func TestMigratorCustomLockerUnlocksAfterCancel(t *testing.T) {
 	// The caller's context is canceled while the lock is held. Each operation must still call Unlock, with a context
 	// that is not canceled and has a deadline.
@@ -556,12 +570,14 @@ func TestMigratorCustomLockerUnlocksAfterCancel(t *testing.T) {
 			defer cancel()
 			locker.calls = nil
 			locker.onLock = cancel
+			locker.unlockErr = errors.New("unlock failed")
 
 			// Act
 			err = tt.act(ctx, conn, opts, m)
 
 			// Check
 			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, locker.unlockErr)
 			assert.Equal(t, []string{"lock", "unlock"}, locker.calls)
 			assert.NoError(t, locker.unlockCtxErr, "Unlock must get a context that is not canceled with the caller's")
 			assert.True(t, locker.unlockHasDeadline, "Unlock must get a bounded context")

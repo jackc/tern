@@ -135,6 +135,8 @@ func (m *Migration) irreversible() bool {
 // must not close it. After a failure or cancellation conn may already be closed when Unlock is called, so a lock that
 // outlives the session must be released without conn. A Locker covers Migrator operations only; InstallCodePackage and
 // LockExecTx keep using the advisory lock.
+//
+// If both the operation and Unlock fail, the Migrator returns both errors joined with [errors.Join].
 type Locker interface {
 	Lock(ctx context.Context, conn *pgx.Conn) error
 	Unlock(ctx context.Context, conn *pgx.Conn) error
@@ -408,10 +410,16 @@ func (m *Migrator) locker() Locker {
 // unlockTimeout bounds Unlock, which does not stop when the caller's context is canceled.
 const unlockTimeout = 10 * time.Second
 
-func (m *Migrator) unlock(ctx context.Context) error {
+func (m *Migrator) unlock(ctx context.Context, err *error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancel()
-	return m.locker().Unlock(ctx, m.conn)
+	if unlockErr := m.locker().Unlock(ctx, m.conn); unlockErr != nil {
+		if *err == nil {
+			*err = unlockErr
+		} else {
+			*err = errors.Join(*err, unlockErr)
+		}
+	}
 }
 
 // MigrateTo migrates to targetVersion
@@ -436,12 +444,7 @@ func (m *Migrator) MigrateTo(ctx context.Context, targetVersion int32) (err erro
 	if err != nil {
 		return err
 	}
-	defer func() {
-		unlockErr := m.unlock(ctx)
-		if err == nil && unlockErr != nil {
-			err = unlockErr
-		}
-	}()
+	defer m.unlock(ctx, &err)
 
 	currentVersion, err := m.GetCurrentVersion(ctx)
 	if err != nil {
@@ -574,12 +577,7 @@ func (m *Migrator) SetVersion(ctx context.Context, version int32) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		unlockErr := m.unlock(ctx)
-		if err == nil && unlockErr != nil {
-			err = unlockErr
-		}
-	}()
+	defer m.unlock(ctx, &err)
 
 	_, err = m.conn.Exec(ctx, "update "+m.versionTable+" set version=$1", version)
 	return err
@@ -590,12 +588,7 @@ func (m *Migrator) ensureSchemaVersionTableExists(ctx context.Context) (err erro
 	if err != nil {
 		return err
 	}
-	defer func() {
-		unlockErr := m.unlock(ctx)
-		if err == nil && unlockErr != nil {
-			err = unlockErr
-		}
-	}()
+	defer m.unlock(ctx, &err)
 
 	if ok, err := m.versionTableExists(ctx); err != nil {
 		return err
